@@ -1,7 +1,12 @@
 #include "ai_assistant.h"
 #include "atomic_file.h"
+#include "conversation_history.h"
+#include "model_compatibility.h"
 
+#include <algorithm>
 #include <fstream>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -10,8 +15,11 @@ namespace {
 
 const char *CONFIG_PATH = "aegis_ai_config.json";
 const char *HISTORY_PATH = "aegis_ai_history.json";
-const size_t MAX_TOOL_ROUNDS = 8;
-const size_t MAX_TOOL_CALLS_PER_RESPONSE = 16;
+const size_t MAX_TOOL_ROUNDS = 4;
+const size_t MAX_TOOL_CALLS_PER_RESPONSE = 4;
+const size_t MAX_TOOL_CALLS_PER_TURN = 8;
+const size_t MAX_STORED_TOOL_CALLS = 16;
+const size_t MAX_INVALID_RESPONSE_RETRIES = 1;
 
 } // namespace
 
@@ -22,7 +30,10 @@ AiAssistant::AiAssistant(AegisToolHost &host)
   client_.setConfig(config_);
   loadHistory();
   if (messages_.empty())
-    messages_.push_back({{"role", "system"}, {"content", systemPrompt()}});
+    messages_.push_back(
+        {{"role", "system"},
+         {"content", ModelCompatibility::systemPrompt(
+                        ToolCallingMode::Native, tools_.definitions())}});
 }
 
 const OllamaConfig &AiAssistant::config() const { return config_; }
@@ -31,25 +42,16 @@ const std::vector<std::string> &AiAssistant::notices() const {
   return notices_;
 }
 
-std::string AiAssistant::systemPrompt() {
-  return "You are Aegis, a concise local productivity assistant inside the "
-         "Aegis C++ terminal app. Help users with ordinary questions and "
-         "their tasks, study tracking, timers, and study planning. The "
-         "available Aegis tools are add_task(description), list_tasks(), "
-         "complete_task(id), get_study_minutes(), "
-         "add_study_minutes(minutes), start_timer(duration_seconds), and "
-         "get_productivity_status(). Use tools only when needed and only "
-         "when the user clearly requested the corresponding action or asks "
-         "for current Aegis data. Ask a concise follow-up before acting if "
-         "the target or amount is ambiguous. Do not invent task or study "
-         "data. Never claim an action happened unless the tool result "
-         "confirms success; mention tool errors or persistence warnings "
-         "accurately. Completing a task, logging study time, adding a task, "
-         "and starting a timer require clear user intent. Use task and "
-         "productivity tools together for recommendations; whenever asked "
-         "what to work on next, refresh both the pending task list and "
-         "productivity status before recommending. Keep replies direct, "
-         "useful, and readable.";
+std::vector<std::string> AiAssistant::takeNotices() {
+  std::vector<std::string> result = std::move(notices_);
+  notices_.clear();
+  return result;
+}
+
+std::vector<OllamaModel> AiAssistant::refreshModels() {
+  models_ = client_.listModels();
+  modelsLoaded_ = true;
+  return models_;
 }
 
 void AiAssistant::loadConfiguration() {
@@ -60,13 +62,40 @@ void AiAssistant::loadConfiguration() {
     const nlohmann::json stored = nlohmann::json::parse(file);
     if (!stored.is_object())
       throw std::runtime_error("configuration root must be a JSON object");
-    config_.endpoint =
-        stored.value("endpoint", config_.endpoint);
+    config_.endpoint = stored.value("endpoint", config_.endpoint);
     config_.model = stored.value("model", config_.model);
-    config_.temperature = stored.value("temperature", config_.temperature);
-    config_.maxTokens = stored.value("max_tokens", config_.maxTokens);
-    config_.timeoutSeconds =
-        stored.value("timeout_seconds", config_.timeoutSeconds);
+    config_.timeoutSeconds = stored.value("timeout_seconds",
+                                          config_.timeoutSeconds);
+
+    if (stored.contains("profiles")) {
+      if (!stored.at("profiles").is_object())
+        throw std::runtime_error("model profiles must be a JSON object");
+      for (auto it = stored.at("profiles").begin();
+           it != stored.at("profiles").end(); ++it)
+        config_.profiles.emplace(it.key(), ModelProfile::fromJson(it.value()));
+    }
+
+    const bool hasLegacyProfile = stored.contains("temperature") ||
+                                  stored.contains("max_tokens") ||
+                                  stored.contains("context_size") ||
+                                  stored.contains("history_turn_limit") ||
+                                  stored.contains("tool_mode") ||
+                                  stored.contains("thinking");
+    if (hasLegacyProfile && config_.profiles.count(config_.model) == 0) {
+      nlohmann::json oldProfile = nlohmann::json::object();
+      for (const char *key : {"temperature", "max_tokens", "context_size",
+                              "history_turn_limit", "tool_mode", "thinking"}) {
+        if (stored.contains(key))
+          oldProfile[key] = stored.at(key);
+      }
+      config_.profiles.emplace(config_.model,
+                               ModelProfile::fromJson(oldProfile));
+    }
+    const auto activeProfile = config_.profiles.find(config_.model);
+    config_.profile = activeProfile == config_.profiles.end()
+                          ? ModelProfile{}
+                          : activeProfile->second;
+    config_.profiles[config_.model] = config_.profile;
     client_.setConfig(config_);
   } catch (const std::exception &error) {
     config_ = OllamaConfig{};
@@ -76,12 +105,21 @@ void AiAssistant::loadConfiguration() {
 }
 
 void AiAssistant::saveConfiguration() const {
+  nlohmann::json profiles = nlohmann::json::object();
+  for (const auto &profile : config_.profiles)
+    profiles[profile.first] = profile.second.toJson();
+  profiles[config_.model] = config_.profile.toJson();
   const nlohmann::json stored = {
       {"endpoint", config_.endpoint},
       {"model", config_.model},
-      {"temperature", config_.temperature},
-      {"max_tokens", config_.maxTokens},
-      {"timeout_seconds", config_.timeoutSeconds}};
+      {"temperature", config_.profile.temperature},
+      {"max_tokens", config_.profile.maxTokens},
+      {"context_size", config_.profile.contextSize},
+      {"history_turn_limit", config_.profile.historyTurnLimit},
+      {"tool_mode", toString(config_.profile.toolMode)},
+      {"thinking", config_.profile.thinking},
+      {"timeout_seconds", config_.timeoutSeconds},
+      {"profiles", std::move(profiles)}};
   aegis::writeFileAtomically(CONFIG_PATH, stored.dump(2) + "\n");
 }
 
@@ -109,7 +147,7 @@ void AiAssistant::loadHistory() {
         const auto &calls = message.at("tool_calls");
         if (role != "assistant" ||
             (!calls.is_null() && !calls.is_array()) ||
-            (calls.is_array() && calls.size() > MAX_TOOL_CALLS_PER_RESPONSE))
+            (calls.is_array() && calls.size() > MAX_STORED_TOOL_CALLS))
           throw std::runtime_error("conversation history contains invalid tool calls");
         for (const auto &call : calls) {
           if (!call.is_object() || !call.contains("function") ||
@@ -125,9 +163,10 @@ void AiAssistant::loadHistory() {
     messages_ = stored;
     if (messages_.empty() || messages_.front().value("role", "") != "system")
       messages_.insert(messages_.begin(),
-                       {{"role", "system"}, {"content", systemPrompt()}});
-    else
-      messages_.front()["content"] = systemPrompt();
+                       {{"role", "system"},
+                        {"content", ModelCompatibility::systemPrompt(
+                                       ToolCallingMode::Native,
+                                       tools_.definitions())}});
   } catch (const std::exception &error) {
     messages_ = nlohmann::json::array();
     notices_.push_back(std::string("AI conversation history could not be loaded: ") +
@@ -144,103 +183,200 @@ std::string AiAssistant::sendMessage(
     const std::function<void(const std::string &)> &onToolCall) {
   if (message.empty())
     throw std::invalid_argument("Message cannot be empty.");
+
+  const ToolCallingMode mode = resolveToolMode();
+  const nlohmann::json definitions =
+      mode == ToolCallingMode::Native ? tools_.definitions()
+                                      : nlohmann::json::array();
+  messages_.front()["content"] =
+      ModelCompatibility::systemPrompt(mode, tools_.definitions());
+  std::size_t droppedTurns = 0;
+  messages_ = trimConversationTurns(
+      messages_, static_cast<std::size_t>(config_.profile.historyTurnLimit),
+      droppedTurns);
+  if (droppedTurns != 0)
+    notices_.push_back("Trimmed " + std::to_string(droppedTurns) +
+                       " older conversation turn(s) to fit this model profile.");
   messages_.push_back({{"role", "user"}, {"content", message}});
   saveHistory();
 
-  for (size_t round = 0; round < MAX_TOOL_ROUNDS; ++round) {
-    const nlohmann::json response = client_.chat(messages_, tools_.definitions());
-    nlohmann::json assistantMessage = response.at("message");
-    if (!assistantMessage.contains("role") ||
-        assistantMessage.at("role") != "assistant")
-      throw std::runtime_error("Ollama returned a message with an invalid role.");
-    if (!assistantMessage.contains("content") ||
-        !assistantMessage.at("content").is_string())
-      throw std::runtime_error("Ollama returned a message with invalid content.");
+  std::size_t toolRounds = 0;
+  std::size_t totalToolCalls = 0;
+  std::size_t invalidResponseRetries = 0;
+  std::set<std::string> executedCalls;
+  std::set<std::string> successfulTools;
+  std::map<std::string, nlohmann::json> toolResults;
+  const std::vector<std::string> expectedTools =
+      ModelCompatibility::expectedToolsForRequest(message);
+  for (;;) {
+    const nlohmann::json format =
+        mode == ToolCallingMode::Structured
+            ? ModelCompatibility::structuredDecisionSchema(tools_.definitions())
+            : nlohmann::json(nullptr);
+    const nlohmann::json response =
+        client_.chat(messages_, definitions, format);
+    if (!response.contains("message") || !response.at("message").is_object())
+      throw std::runtime_error("Ollama response did not contain a chat message.");
 
-    nlohmann::json toolCalls = nlohmann::json::array();
-    if (assistantMessage.contains("tool_calls") &&
-        !assistantMessage.at("tool_calls").is_null()) {
-      if (!assistantMessage.at("tool_calls").is_array())
-        throw std::runtime_error("Ollama returned malformed tool calls.");
-      toolCalls = assistantMessage.at("tool_calls");
+    const nlohmann::json assistantMessage = response.at("message");
+    ModelTurn turn;
+    try {
+      turn = ModelCompatibility::parseResponse(assistantMessage, mode, tools_);
+      if (turn.toolCalls.empty() && turn.content.empty())
+        throw std::runtime_error("Ollama returned an empty assistant response.");
+    } catch (const std::exception &error) {
+      if (invalidResponseRetries++ >= MAX_INVALID_RESPONSE_RETRIES)
+        throw;
+      messages_.push_back(
+          {{"role", "user"},
+           {"content",
+            std::string("Your previous response was rejected: ") + error.what() +
+                " Retry once using the exact response format and tool "
+                "signatures in the system instructions. For tool calls, use "
+                "only that tool's required argument names and types. For a "
+                "final response, set name to an empty string and arguments "
+                "to an empty object. Do not claim that a tool ran."}});
+      saveHistory();
+      continue;
     }
-    if (toolCalls.size() > MAX_TOOL_CALLS_PER_RESPONSE)
-      throw std::runtime_error("Ollama returned too many tool calls in one response.");
-    for (auto &call : toolCalls) {
-      if (!call.is_object() || !call.contains("function") ||
-          !call.at("function").is_object() ||
-          !call.at("function").contains("name") ||
-          !call.at("function").at("name").is_string() ||
-          !call.at("function").contains("arguments"))
-        throw std::runtime_error("Ollama returned a malformed tool call.");
-      const auto &arguments = call.at("function").at("arguments");
-      if (arguments.is_string()) {
+
+    if (turn.needsStructuredArguments) {
+      if (turn.toolCalls.size() != 1)
+        throw std::runtime_error(
+            "Structured mode must select exactly one tool at a time.");
+      const std::string toolName = turn.toolCalls.front().name;
+      nlohmann::json argumentMessages = messages_;
+      argumentMessages.push_back(assistantMessage);
+      argumentMessages.push_back(
+          {{"role", "user"},
+           {"content", "Return only the JSON arguments object for the selected "
+                       "tool '" +
+                           toolName +
+                           "'. Use the original request and the tool's required "
+                           "argument names and types. Do not select another "
+                           "tool or add explanatory text."}});
+      const nlohmann::json argumentSchema =
+          ModelCompatibility::structuredArgumentsSchema(tools_.definitions(),
+                                                        toolName);
+      bool argumentsReady = false;
+      for (std::size_t retry = 0;
+           retry <= MAX_INVALID_RESPONSE_RETRIES && !argumentsReady; ++retry) {
+        const nlohmann::json argumentResponse =
+            client_.chat(argumentMessages, nlohmann::json::array(),
+                         argumentSchema);
+        if (!argumentResponse.contains("message") ||
+            !argumentResponse.at("message").is_object())
+          throw std::runtime_error(
+              "Ollama returned no message while generating tool arguments.");
         try {
-          nlohmann::json parsedArguments =
-              nlohmann::json::parse(arguments.get<std::string>());
-          if (!parsedArguments.is_object())
-            throw std::runtime_error("Tool arguments must be a JSON object.");
-          call["function"]["arguments"] = std::move(parsedArguments);
-        } catch (const nlohmann::json::exception &error) {
-          throw std::runtime_error(std::string("Ollama returned malformed tool arguments: ") +
-                                   error.what());
+          turn.toolCalls.front().arguments =
+              ModelCompatibility::parseStructuredArguments(
+                  argumentResponse.at("message"), toolName, tools_);
+          argumentsReady = true;
+        } catch (const std::exception &error) {
+          if (retry == MAX_INVALID_RESPONSE_RETRIES)
+            throw;
+          argumentMessages.push_back(
+              {{"role", "user"},
+               {"content", std::string("The arguments were rejected: ") +
+                               error.what() +
+                               " Return a corrected JSON object only."}});
         }
-      } else if (!arguments.is_object()) {
-        throw std::runtime_error("Tool arguments must be a JSON object.");
       }
     }
 
-    const std::string content =
-        assistantMessage.value("content", std::string());
-    if (toolCalls.empty() && content.empty())
-      throw std::runtime_error("Ollama returned an empty assistant response.");
-    if (toolCalls.empty())
-      assistantMessage.erase("tool_calls");
-    else
-      assistantMessage["tool_calls"] = toolCalls;
+    if (turn.toolCalls.empty()) {
+      std::string finalContent = turn.content;
+      for (const std::string &expectedTool : expectedTools) {
+        if (successfulTools.find(expectedTool) != successfulTools.end())
+          continue;
+        const auto result = toolResults.find(expectedTool);
+        if (result != toolResults.end() && result->second.is_object() &&
+            result->second.value("cancelled", false)) {
+          finalContent =
+              "That task was not completed because terminal confirmation was "
+              "not granted.";
+        } else if (result != toolResults.end() &&
+                   result->second.is_object() &&
+                   result->second.contains("error") &&
+                   result->second.at("error").is_string()) {
+          finalContent = "Aegis could not confirm the requested action: " +
+                         result->second.at("error").get<std::string>();
+        } else {
+          finalContent =
+              "I could not verify that request using an Aegis tool, so I "
+              "cannot claim it succeeded. Check the selected tool mode in "
+              "settings or try again.";
+        }
+        break;
+      }
+      messages_.push_back({{"role", "assistant"}, {"content", finalContent}});
+      saveHistory();
+      return finalContent;
+    }
 
+    if (mode == ToolCallingMode::Off)
+      throw std::runtime_error("The selected model profile has tools disabled.");
+    if (turn.toolCalls.size() > MAX_TOOL_CALLS_PER_RESPONSE ||
+        totalToolCalls + turn.toolCalls.size() > MAX_TOOL_CALLS_PER_TURN) {
+      messages_.push_back(
+          {{"role", "assistant"},
+           {"content", "I stopped because this request exceeded Aegis's tool-call limit."}});
+      saveHistory();
+      throw std::runtime_error(
+          "The assistant exceeded the per-response or per-turn tool-call limit.");
+    }
+    if (toolRounds >= MAX_TOOL_ROUNDS) {
+      messages_.push_back(
+          {{"role", "assistant"},
+           {"content", "I stopped because this request exceeded Aegis's tool-call round limit."}});
+      saveHistory();
+      throw std::runtime_error(
+          "The assistant reached its tool-call round limit. Continue with a new message.");
+    }
+
+    ++toolRounds;
+    totalToolCalls += turn.toolCalls.size();
     messages_.push_back(assistantMessage);
     saveHistory();
 
-    if (toolCalls.empty())
-      return content;
-
-    for (const auto &call : toolCalls) {
-      std::string toolName = "unknown";
+    for (const ModelToolCall &call : turn.toolCalls) {
+      if (onToolCall)
+        onToolCall(call.name);
+      const std::string callKey = call.name + ":" + call.arguments.dump();
       nlohmann::json result;
-      try {
-        if (!call.is_object() || !call.contains("function") ||
-            !call.at("function").is_object())
-          throw std::invalid_argument("Tool call has no function object.");
-        const auto &function = call.at("function");
-        if (!function.contains("name") || !function.at("name").is_string())
-          throw std::invalid_argument("Tool call has no function name.");
-        toolName = function.at("name").get<std::string>();
-        if (!function.contains("arguments"))
-          throw std::invalid_argument("Tool call has no arguments.");
-        nlohmann::json arguments = function.at("arguments");
-        if (arguments.is_string())
-          arguments = nlohmann::json::parse(arguments.get<std::string>());
-        if (onToolCall)
-          onToolCall(toolName);
-        result = tools_.execute(toolName, arguments);
-      } catch (const std::exception &error) {
-        result = {{"success", false}, {"error", error.what()}};
+      if (!executedCalls.insert(callKey).second) {
+        result = {{"success", false},
+                  {"error", "Repeated identical tool call was not executed."}};
+      } else {
+        try {
+          result = tools_.execute(call.name, call.arguments);
+        } catch (const std::exception &error) {
+          result = {{"success", false}, {"error", error.what()}};
+        }
       }
-
+      toolResults[call.name] = result;
+      if (result.is_object() && result.contains("success") &&
+          result.at("success").is_boolean() &&
+          result.at("success").get<bool>())
+        successfulTools.insert(call.name);
       messages_.push_back({{"role", "tool"},
-                           {"tool_name", toolName},
+                           {"tool_name", call.name},
                            {"content", result.dump()}});
       saveHistory();
     }
   }
-  throw std::runtime_error(
-      "The assistant reached its tool-call limit. Please continue with a new message.");
 }
 
 void AiAssistant::clearConversation() {
+  const ToolCallingMode mode = config_.profile.toolMode ==
+                                       ToolCallingMode::Structured
+                                   ? ToolCallingMode::Structured
+                                   : ToolCallingMode::Native;
   messages_ = nlohmann::json::array(
-      {{{"role", "system"}, {"content", systemPrompt()}}});
+      {{{"role", "system"},
+        {"content",
+         ModelCompatibility::systemPrompt(mode, tools_.definitions())}}});
   saveHistory();
 }
 
@@ -249,7 +385,12 @@ void AiAssistant::changeModel(const std::string &model) {
     throw std::invalid_argument("Model name cannot be empty.");
   const OllamaConfig previous = config_;
   OllamaConfig updated = config_;
+  updated.profiles[updated.model] = updated.profile;
   updated.model = model;
+  const auto profile = updated.profiles.find(model);
+  updated.profile = profile == updated.profiles.end() ? ModelProfile{}
+                                                       : profile->second;
+  updated.profiles[model] = updated.profile;
   client_.setConfig(updated);
   config_ = std::move(updated);
   try {
@@ -259,6 +400,38 @@ void AiAssistant::changeModel(const std::string &model) {
     client_.setConfig(previous);
     throw;
   }
+}
+
+void AiAssistant::updateProfile(const ModelProfile &profile) {
+  profile.validate();
+  const OllamaConfig previous = config_;
+  OllamaConfig updated = config_;
+  updated.profile = profile;
+  updated.profiles[updated.model] = profile;
+  client_.setConfig(updated);
+  config_ = std::move(updated);
+  try {
+    saveConfiguration();
+  } catch (const std::exception &) {
+    config_ = previous;
+    client_.setConfig(previous);
+    throw;
+  }
+}
+
+ToolCallingMode AiAssistant::resolveToolMode() {
+  if (config_.profile.toolMode != ToolCallingMode::Auto)
+    return config_.profile.toolMode;
+  const std::vector<OllamaModel> models = refreshModels();
+  const auto model = std::find_if(
+      models.begin(), models.end(), [this](const OllamaModel &candidate) {
+        return candidate.name == config_.model;
+      });
+  if (model == models.end())
+    throw std::runtime_error("Selected Ollama model '" + config_.model +
+                             "' is not installed. Use settings to select an "
+                             "installed model; Aegis will not switch models automatically.");
+  return ModelCompatibility::resolveMode(config_.profile.toolMode, *model);
 }
 
 } // namespace aegis

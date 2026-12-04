@@ -8,6 +8,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstring>
+#include <cmath>
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -45,10 +46,6 @@ void showCursor() { cout << "\033[?25h"; }
 void altScreen() { cout << "\033[?1049h"; }
 void mainScreen() { cout << "\033[?1049l"; }
 } // namespace Term
-
-namespace aegis {
-volatile std::sig_atomic_t interruptRequested = 0;
-}
 
 class TimerTerminalMode {
 public:
@@ -410,6 +407,8 @@ public:
                      << Term::DIM << "  Aegis is thinking..." << Term::RESET
                      << flush;
               });
+          for (const string &notice : assistant.takeNotices())
+            cout << Term::WARN << "  " << notice << Term::RESET << "\n";
           cout << "\r" << string(32, ' ') << "\r" << Term::PURPLE << Term::BOLD
                << "  Aegis:" << Term::RESET << "\n";
           istringstream lines(response);
@@ -417,6 +416,8 @@ public:
           while (getline(lines, line))
             cout << Term::TEXT << "  │ " << line << Term::RESET << "\n";
         } catch (const exception &error) {
+          for (const string &notice : assistant.takeNotices())
+            cout << Term::WARN << "  " << notice << Term::RESET << "\n";
           cout << "\r" << string(32, ' ') << "\r" << Term::ALERT
                << "  AI error: " << error.what() << Term::RESET << "\n";
         }
@@ -427,6 +428,174 @@ public:
       cout << Term::ALERT << "  AI initialization failed: " << error.what()
            << Term::RESET << "\n";
       lastLog = "AI initialization failed.";
+    }
+  }
+
+  void runSettings() {
+    try {
+      aegis::AiAssistant assistant(*this);
+      for (const string &notice : assistant.takeNotices())
+        cout << Term::WARN << "  " << notice << Term::RESET << "\n";
+
+      vector<aegis::OllamaModel> models;
+      string discoveryError;
+      auto refreshModels = [&]() {
+        try {
+          models = assistant.refreshModels();
+          discoveryError.clear();
+        } catch (const exception &error) {
+          models.clear();
+          discoveryError = error.what();
+        }
+      };
+      auto showModels = [&]() {
+        const auto &config = assistant.config();
+        cout << "\n" << Term::PURPLE << Term::BOLD
+             << "  MODEL SETTINGS" << Term::RESET << "\n"
+             << "  Active: " << Term::ACCENT << config.model << Term::RESET
+             << "  |  Tool mode: " << aegis::toString(config.profile.toolMode)
+             << "\n";
+        const bool activeInstalled =
+            find_if(models.begin(), models.end(),
+                    [&](const aegis::OllamaModel &model) {
+                      return model.name == config.model;
+                    }) != models.end();
+        if (!activeInstalled)
+          cout << Term::WARN << "  Selected model is not in the current Ollama "
+               << "model list; it will not be changed automatically."
+               << Term::RESET << "\n";
+        if (!discoveryError.empty())
+          cout << Term::ALERT << "  Model discovery failed: " << discoveryError
+               << Term::RESET << "\n";
+        else if (models.empty())
+          cout << Term::DIM << "  No installed models were reported.\n"
+               << Term::RESET;
+        else {
+          cout << "  Installed models:\n";
+          for (size_t i = 0; i < models.size(); ++i) {
+            const auto &model = models[i];
+            cout << "    [" << i + 1 << "] " << model.name;
+            if (model.name == config.model)
+              cout << Term::SUCCESS << "  (active)" << Term::RESET;
+            if (!model.parameterSize.empty())
+              cout << "  " << model.parameterSize;
+            if (model.contextLength)
+              cout << "  context " << *model.contextLength;
+            cout << "  |  ";
+            if (!model.capabilitiesKnown)
+              cout << "tool support unknown";
+            else
+              cout << (model.supportsTools ? "native tools advertised"
+                                           : "no native tools advertised");
+            cout << "\n";
+          }
+        }
+        cout << "  Enter a model number to select, r to refresh, p to edit "
+             << "profile, q to return.\n"
+             << Term::ACCENT << "  Settings> " << Term::TEXT << flush;
+      };
+      auto editProfile = [&]() {
+        for (;;) {
+          const aegis::ModelProfile &current = assistant.config().profile;
+          cout << "\n" << Term::PURPLE << Term::BOLD
+               << "  PROFILE FOR " << assistant.config().model << Term::RESET
+               << "\n"
+               << "    1. Temperature: " << current.temperature << "\n"
+               << "    2. Maximum generated tokens: " << current.maxTokens << "\n"
+               << "    3. Context size: " << current.contextSize << "\n"
+               << "    4. Retained conversation turns: "
+               << current.historyTurnLimit << "\n"
+               << "    5. Tool-calling mode: "
+               << aegis::toString(current.toolMode) << "\n"
+               << "    6. Thinking tokens: "
+               << (current.thinking ? "enabled" : "disabled") << "\n"
+               << "    q. Return\n"
+               << Term::ACCENT << "  Profile> " << Term::TEXT << flush;
+          string choice;
+          if (!getline(cin, choice) || choice == "q" || choice == "Q")
+            return;
+          aegis::ModelProfile updated = current;
+          try {
+            if (choice == "5") {
+              cout << "  Mode (auto/native/structured/off): " << flush;
+              string mode;
+              if (!getline(cin, mode))
+                return;
+              updated.toolMode = aegis::toolCallingModeFromString(mode);
+            } else if (choice == "6") {
+              cout << "  Thinking (on/off): " << flush;
+              string thinking;
+              if (!getline(cin, thinking))
+                return;
+              if (thinking == "on" || thinking == "true")
+                updated.thinking = true;
+              else if (thinking == "off" || thinking == "false")
+                updated.thinking = false;
+              else
+                throw invalid_argument("Thinking must be on or off.");
+            } else {
+              cout << "  New value: " << flush;
+              string value;
+              if (!getline(cin, value))
+                return;
+              size_t parsed = 0;
+              if (choice == "1") {
+                updated.temperature = stod(value, &parsed);
+                if (parsed != value.size())
+                  throw invalid_argument("Enter a numeric temperature.");
+              } else {
+                const int number = stoi(value, &parsed);
+                if (parsed != value.size())
+                  throw invalid_argument("Enter a whole number.");
+                if (choice == "2")
+                  updated.maxTokens = number;
+                else if (choice == "3")
+                  updated.contextSize = number;
+                else if (choice == "4")
+                  updated.historyTurnLimit = number;
+                else
+                  throw invalid_argument("Choose a listed profile setting.");
+              }
+            }
+            assistant.updateProfile(updated);
+            cout << Term::SUCCESS << "  Profile saved for "
+                 << assistant.config().model << ".\n" << Term::RESET;
+          } catch (const exception &error) {
+            cout << Term::ALERT << "  " << error.what() << Term::RESET << "\n";
+          }
+        }
+      };
+
+      refreshModels();
+      for (;;) {
+        showModels();
+        string command;
+        if (!getline(cin, command) || command == "q" || command == "Q")
+          break;
+        if (command == "r" || command == "R") {
+          refreshModels();
+          continue;
+        }
+        if (command == "p" || command == "P") {
+          editProfile();
+          continue;
+        }
+        try {
+          size_t parsed = 0;
+          const unsigned long selection = stoul(command, &parsed);
+          if (parsed != command.size() || selection < 1 ||
+              selection > models.size())
+            throw invalid_argument("Select a model number from the current list.");
+          assistant.changeModel(models[selection - 1].name);
+          cout << Term::SUCCESS << "  Active model saved as "
+               << assistant.config().model << ".\n" << Term::RESET;
+        } catch (const exception &error) {
+          cout << Term::ALERT << "  " << error.what() << Term::RESET << "\n";
+        }
+      }
+    } catch (const exception &error) {
+      cout << Term::ALERT << "  Settings could not be opened: " << error.what()
+           << Term::RESET << "\n";
     }
   }
 
@@ -595,6 +764,9 @@ public:
     dispatcher["ask"] = [this](const vector<string> &args) {
       runAssistant(args);
     };
+    dispatcher["settings"] = [this](const vector<string> &) {
+      runSettings();
+    };
   }
 
   void load() {
@@ -759,7 +931,7 @@ public:
 
     cout << "  " << Term::DIM
          << "Commands: study <min> | edit time <min> | add <task> \n"
-         << "            done <id> | timer <val>[s/m/h] | ask | exit\n\n"
+         << "            done <id> | timer <val>[s/m/h] | ask | settings | exit\n\n"
          << Term::RESET;
     cout << "  " << Term::ACCENT << "╰─❯ " << Term::TEXT;
   }

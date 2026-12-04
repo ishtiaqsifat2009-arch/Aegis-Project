@@ -13,14 +13,18 @@ nlohmann::json functionTool(const std::string &name,
                             const std::string &description,
                             const nlohmann::json &properties,
                             const nlohmann::json &required) {
+  const nlohmann::json normalizedProperties =
+      properties.is_object() ? properties : nlohmann::json::object();
+  const nlohmann::json normalizedRequired =
+      required.is_array() ? required : nlohmann::json::array();
   return {{"type", "function"},
           {"function",
            {{"name", name},
             {"description", description},
             {"parameters",
              {{"type", "object"},
-              {"properties", properties},
-              {"required", required},
+              {"properties", normalizedProperties},
+              {"required", normalizedRequired},
               {"additionalProperties", false}}}}}};
 }
 
@@ -68,27 +72,42 @@ std::string stringArgument(const nlohmann::json &arguments, const char *name) {
   return arguments.at(name).get<std::string>();
 }
 
+void validateNoArguments(const nlohmann::json &arguments) {
+  requireObject(arguments);
+  requireOnlyKeys(arguments, {});
+}
+
 } // namespace
 
 AegisToolRegistry::AegisToolRegistry(AegisToolHost &host) {
   const nlohmann::json stringProperty = {
-      {"type", "string"}, {"description", "A concise task description."}};
+      {"type", "string"},
+      {"description", "A concise task description."},
+      {"minLength", 1},
+      {"maxLength", 500}};
   tools_.emplace(
       "add_task",
       Tool{functionTool("add_task", "Add one task to the Aegis task queue.",
                         {{"description", stringProperty}}, {"description"}),
-           [&host](const nlohmann::json &arguments) {
+           [](const nlohmann::json &arguments) {
              requireObject(arguments);
              requireOnlyKeys(arguments, {"description"});
+             const std::string description =
+                 stringArgument(arguments, "description");
+             if (description.empty() || description.size() > 500)
+               throw std::invalid_argument(
+                   "Task description must contain 1 to 500 characters.");
+           },
+           [&host](const nlohmann::json &arguments) {
              return host.addTask(stringArgument(arguments, "description"));
            }});
 
   tools_.emplace(
       "list_tasks",
       Tool{functionTool("list_tasks", "List all pending Aegis tasks.", {}, {}),
+           validateNoArguments,
            [&host](const nlohmann::json &arguments) {
-             requireObject(arguments);
-             requireOnlyKeys(arguments, {});
+             (void)arguments;
              return host.listTasks();
            }});
 
@@ -96,11 +115,16 @@ AegisToolRegistry::AegisToolRegistry(AegisToolHost &host) {
       "complete_task",
       Tool{functionTool("complete_task", "Mark a pending task as complete.",
                         {{"id", {{"type", "integer"},
+                                 {"minimum", 1},
                                  {"description", "The task ID to complete."}}}},
                         {"id"}),
+           [](const nlohmann::json &arguments) {
+                                  requireObject(arguments);
+                                  requireOnlyKeys(arguments, {"id"});
+                                  if (integerArgument(arguments, "id") < 1)
+                                    throw std::invalid_argument("Task ID must be positive.");
+           },
            [&host](const nlohmann::json &arguments) {
-             requireObject(arguments);
-             requireOnlyKeys(arguments, {"id"});
              return host.completeTask(integerArgument(arguments, "id"));
            }});
 
@@ -109,9 +133,9 @@ AegisToolRegistry::AegisToolRegistry(AegisToolHost &host) {
       Tool{functionTool("get_study_minutes",
                         "Get the total number of study minutes recorded.",
                         {}, {}),
+           validateNoArguments,
            [&host](const nlohmann::json &arguments) {
-             requireObject(arguments);
-             requireOnlyKeys(arguments, {});
+             (void)arguments;
              return host.getStudyMinutes();
            }});
 
@@ -122,11 +146,19 @@ AegisToolRegistry::AegisToolRegistry(AegisToolHost &host) {
                "Log a positive number of additional study minutes.",
                {{"minutes",
                  {{"type", "integer"},
+                  {"minimum", 1},
+                  {"maximum", 10080},
                   {"description", "The additional study minutes to record."}}}},
                {"minutes"}),
-           [&host](const nlohmann::json &arguments) {
+           [](const nlohmann::json &arguments) {
              requireObject(arguments);
              requireOnlyKeys(arguments, {"minutes"});
+             const int minutes = integerArgument(arguments, "minutes");
+             if (minutes < 1 || minutes > 10080)
+               throw std::invalid_argument(
+                   "Study minutes must be between 1 and 10080.");
+           },
+           [&host](const nlohmann::json &arguments) {
              return host.addStudyMinutes(integerArgument(arguments, "minutes"));
            }});
 
@@ -137,16 +169,21 @@ AegisToolRegistry::AegisToolRegistry(AegisToolHost &host) {
                         "provided in seconds (at most 24 hours).",
                         {{"duration_seconds",
                           {{"type", "integer"},
+                           {"minimum", 1},
+                           {"maximum", 86400},
                            {"description", "Timer length in whole seconds."}}}},
                         {"duration_seconds"}),
-           [&host](const nlohmann::json &arguments) {
+           [](const nlohmann::json &arguments) {
              requireObject(arguments);
              requireOnlyKeys(arguments, {"duration_seconds"});
              const int seconds = integerArgument(arguments, "duration_seconds");
              if (seconds < 1 || seconds > 86400)
                throw std::invalid_argument(
                    "Timer duration must be between 1 second and 24 hours.");
-             return host.startTimer(seconds);
+           },
+           [&host](const nlohmann::json &arguments) {
+             return host.startTimer(
+                 integerArgument(arguments, "duration_seconds"));
            }});
 
   tools_.emplace(
@@ -154,9 +191,9 @@ AegisToolRegistry::AegisToolRegistry(AegisToolHost &host) {
       Tool{functionTool("get_productivity_status",
                         "Get study progress and task completion statistics.",
                         {}, {}),
+           validateNoArguments,
            [&host](const nlohmann::json &arguments) {
-             requireObject(arguments);
-             requireOnlyKeys(arguments, {});
+             (void)arguments;
              return host.productivityStatus();
            }});
 }
@@ -168,12 +205,25 @@ nlohmann::json AegisToolRegistry::definitions() const {
   return result;
 }
 
+bool AegisToolRegistry::hasTool(const std::string &name) const {
+  return tools_.find(name) != tools_.end();
+}
+
 nlohmann::json AegisToolRegistry::execute(
     const std::string &name, const nlohmann::json &arguments) const {
   const auto it = tools_.find(name);
   if (it == tools_.end())
     throw std::invalid_argument("Unknown Aegis tool: " + name);
+  it->second.validator(arguments);
   return it->second.handler(arguments);
+}
+
+void AegisToolRegistry::validate(const std::string &name,
+                                 const nlohmann::json &arguments) const {
+  const auto it = tools_.find(name);
+  if (it == tools_.end())
+    throw std::invalid_argument("Unknown Aegis tool: " + name);
+  it->second.validator(arguments);
 }
 
 } // namespace aegis

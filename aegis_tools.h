@@ -27,14 +27,19 @@ public:
   explicit AegisToolRegistry(AegisToolHost &host);
 
   nlohmann::json definitions() const;
+  bool hasTool(const std::string &name) const;
+  void validate(const std::string &name,
+                const nlohmann::json &arguments) const;
   nlohmann::json execute(const std::string &name,
                          const nlohmann::json &arguments) const;
 
 private:
+  using Validator = std::function<void(const nlohmann::json &)>;
   using Handler = std::function<nlohmann::json(const nlohmann::json &)>;
 
   struct Tool {
     nlohmann::json definition;
+    Validator validator;
     Handler handler;
   };
 
