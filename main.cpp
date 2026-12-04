@@ -1,13 +1,23 @@
+#include "ai_assistant.h"
+#include "atomic_file.h"
+#include "interrupt_state.h"
+
 #include <algorithm>
+#include <cerrno>
+#include <cctype>
 #include <chrono>
 #include <csignal>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -36,6 +46,67 @@ void altScreen() { cout << "\033[?1049h"; }
 void mainScreen() { cout << "\033[?1049l"; }
 } // namespace Term
 
+namespace aegis {
+volatile std::sig_atomic_t interruptRequested = 0;
+}
+
+class TimerTerminalMode {
+public:
+  TimerTerminalMode() {
+    if (!isatty(STDIN_FILENO))
+      return;
+    if (tcgetattr(STDIN_FILENO, &originalSettings_) < 0)
+      throw system_error(errno, generic_category(),
+                         "Unable to read terminal settings");
+    originalFlags_ = fcntl(STDIN_FILENO, F_GETFL, 0);
+    if (originalFlags_ < 0)
+      throw system_error(errno, generic_category(),
+                         "Unable to read terminal flags");
+
+    termios timerSettings = originalSettings_;
+    timerSettings.c_lflag &= ~(ICANON | ECHO);
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &timerSettings) < 0)
+      throw system_error(errno, generic_category(),
+                         "Unable to configure timer input");
+    settingsChanged_ = true;
+    if (fcntl(STDIN_FILENO, F_SETFL, originalFlags_ | O_NONBLOCK) < 0) {
+      const int error = errno;
+      tcsetattr(STDIN_FILENO, TCSANOW, &originalSettings_);
+      settingsChanged_ = false;
+      throw system_error(error, generic_category(),
+                         "Unable to configure nonblocking timer input");
+    }
+    flagsChanged_ = true;
+    Term::hideCursor();
+  }
+
+  ~TimerTerminalMode() {
+    if (flagsChanged_ && fcntl(STDIN_FILENO, F_SETFL, originalFlags_) < 0)
+      cerr << "Unable to restore terminal flags: " << strerror(errno) << "\n";
+    if (settingsChanged_ &&
+        tcsetattr(STDIN_FILENO, TCSANOW, &originalSettings_) < 0)
+      cerr << "Unable to restore terminal settings: " << strerror(errno) << "\n";
+    Term::showCursor();
+  }
+
+  bool readKey(char &key) const {
+    if (!flagsChanged_)
+      return false;
+    const ssize_t count = read(STDIN_FILENO, &key, 1);
+    if (count > 0)
+      return true;
+    if (count == 0 || errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+      return false;
+    throw system_error(errno, generic_category(), "Unable to read timer input");
+  }
+
+private:
+  termios originalSettings_{};
+  int originalFlags_ = -1;
+  bool settingsChanged_ = false;
+  bool flagsChanged_ = false;
+};
+
 // data struct
 struct Task {
   int id;
@@ -47,28 +118,40 @@ struct Task {
   }
 
   static Task deserialize(const string &data) {
-    Task t;
+    Task t{};
     size_t p1 = data.find('|');
+    if (p1 == string::npos)
+      throw invalid_argument("Task record is missing required fields.");
     size_t p2 = data.find('|', p1 + 1);
-    if (p1 != string::npos && p2 != string::npos) {
-      t.id = stoi(data.substr(0, p1));
-      t.completed = stoi(data.substr(p1 + 1, p2 - p1 - 1));
-      t.description = data.substr(p2 + 1);
-    }
+    if (p2 == string::npos)
+      throw invalid_argument("Task record is missing required fields.");
+
+    size_t parsedId = 0;
+    size_t parsedCompleted = 0;
+    const string idText = data.substr(0, p1);
+    const string completedText = data.substr(p1 + 1, p2 - p1 - 1);
+    t.id = stoi(idText, &parsedId);
+    const int completed = stoi(completedText, &parsedCompleted);
+    if (parsedId != idText.size() || parsedCompleted != completedText.size() ||
+        t.id < 1 || (completed != 0 && completed != 1))
+      throw invalid_argument("Task record contains invalid values.");
+    t.completed = completed == 1;
+    t.description = data.substr(p2 + 1);
     return t;
   }
 };
 
 // Engine
-class AegisEngine {
+class AegisEngine : public aegis::AegisToolHost {
 private:
   int studyMinutes = 0;
   const int GOAL = 180;
   vector<Task> tasks;
+  vector<string> preservedTaskRecords;
   int nextTaskId = 1;
   string lastLog = "Aesthetics online. AI module idling.";
-  string aiResponse = "";
   bool running = true;
+  bool persistenceLoadFailed = false;
 
   map<string, function<void(const vector<string> &)>> dispatcher;
 
@@ -145,24 +228,29 @@ private:
     if (input.empty())
       return -1;
     char unit = input.back();
-    string valStr = input.substr(0, input.size() - 1);
-    int val = 0;
+    const bool hasUnit = !isdigit(static_cast<unsigned char>(unit));
+    const string valStr =
+        hasUnit ? input.substr(0, input.size() - 1) : input;
+    long long value = 0;
     try {
-      if (isdigit(unit))
-        val = stoi(input);
-      else
-        val = stoi(valStr);
-    } catch (...) {
+      size_t parsed = 0;
+      value = stoll(valStr, &parsed);
+      if (parsed != valStr.size() || value <= 0)
+        return -1;
+    } catch (const exception &) {
       return -1;
     }
 
-    if (unit == 'h')
-      return val * 3600;
-    if (unit == 'm')
-      return val * 60;
-    if (unit == 's' || isdigit(unit))
-      return val;
-    return -1;
+    long long multiplier = 1;
+    if (hasUnit && unit == 'h')
+      multiplier = 3600;
+    else if (hasUnit && unit == 'm')
+      multiplier = 60;
+    else if (hasUnit && unit != 's')
+      return -1;
+    if (value > numeric_limits<int>::max() / multiplier)
+      return -1;
+    return static_cast<int>(value * multiplier);
   }
 
   void drawTimerFrame(int remaining, int total, const string &title) {
@@ -189,6 +277,59 @@ private:
          << Term::RESET;
   }
 
+  aegis::json markTaskComplete(int id, bool persist) {
+    if (id < 1)
+      return {{"success", false}, {"error", "Task ID must be positive."}};
+    const auto task = find_if(tasks.begin(), tasks.end(),
+                              [id](const Task &candidate) {
+                                return candidate.id == id;
+                              });
+    if (task == tasks.end())
+      return {{"success", false}, {"error", "Task ID not found."}};
+    if (task->completed)
+      return {{"success", false}, {"error", "Task is already complete."}};
+    task->completed = true;
+    const bool persisted = !persist || save();
+    return {{"success", true},
+            {"persisted", persisted},
+            {"task", {{"id", task->id}, {"description", task->description}}},
+            {"message", persisted ? "Task marked complete."
+                                  : "Task marked complete in memory, but saving failed."}};
+  }
+
+  aegis::json createTaskRecord(const string &description) {
+    if (description.empty())
+      return {{"success", false}, {"error", "Task description cannot be empty."}};
+    if (description.find_first_of("\r\n") != string::npos)
+      return {{"success", false},
+              {"error", "Task descriptions cannot contain line breaks."}};
+    if (nextTaskId < 1 || nextTaskId == numeric_limits<int>::max())
+      return {{"success", false}, {"error", "No task IDs are available."}};
+    tasks.push_back({nextTaskId++, description, false});
+    const bool persisted = save();
+    return {{"success", true},
+            {"persisted", persisted},
+            {"task", {{"id", tasks.back().id},
+                      {"description", tasks.back().description}}},
+            {"message", persisted ? "Task added." : "Task added in memory, but saving failed."}};
+  }
+
+  aegis::json adjustStudyMinutes(int minutes) {
+    const long long updated =
+        static_cast<long long>(studyMinutes) + static_cast<long long>(minutes);
+    if (updated < numeric_limits<int>::min() ||
+        updated > numeric_limits<int>::max())
+      return {{"success", false}, {"error", "Study total is too large to update."}};
+    studyMinutes = static_cast<int>(updated);
+    const bool persisted = save();
+    return {{"success", true},
+            {"persisted", persisted},
+            {"study_minutes", studyMinutes},
+            {"added_minutes", minutes},
+            {"message", persisted ? "Study time logged."
+                                  : "Study time logged in memory, but saving failed."}};
+  }
+
 public:
   AegisEngine() { setupCommands(); }
   ~AegisEngine() {
@@ -196,20 +337,200 @@ public:
     Term::mainScreen();
   }
 
+  void runAssistant(const vector<string> &args) {
+    try {
+      aegis::AiAssistant assistant(*this);
+      cout << "\n" << Term::PURPLE << Term::BOLD
+           << "  AEGIS AI  " << Term::RESET << Term::DIM << "Model: "
+           << assistant.config().model
+           << "  |  /exit to return  /clear to reset  /model [name] to change\n"
+           << Term::RESET;
+      for (const string &notice : assistant.notices())
+        cout << Term::WARN << "  " << notice << Term::RESET << "\n";
+
+      string pendingMessage;
+      for (size_t i = 1; i < args.size(); ++i)
+        pendingMessage += (pendingMessage.empty() ? "" : " ") + args[i];
+
+      while (!aegis::interruptRequested) {
+        string message;
+        if (!pendingMessage.empty()) {
+          message = pendingMessage;
+          pendingMessage.clear();
+          cout << Term::ACCENT << "  You: " << Term::TEXT << message
+               << Term::RESET << "\n";
+        } else {
+          cout << Term::ACCENT << "  You: " << Term::TEXT << flush;
+          if (!getline(cin, message))
+            break;
+        }
+
+        if (message == "/exit" || message == "exit" || message == "quit")
+          break;
+        if (message == "/clear") {
+          cout << Term::WARN << "  Clear saved conversation history? [y/N] "
+               << Term::RESET << flush;
+          string confirmation;
+          if (!getline(cin, confirmation))
+            break;
+          if (confirmation == "y" || confirmation == "Y" ||
+              confirmation == "yes" || confirmation == "YES") {
+            assistant.clearConversation();
+            cout << Term::SUCCESS << "  Conversation cleared.\n" << Term::RESET;
+          } else {
+            cout << Term::DIM << "  Conversation kept.\n" << Term::RESET;
+          }
+          continue;
+        }
+        if (message == "/model" || message.compare(0, 7, "/model ") == 0) {
+          const string model = message == "/model" ? "" : message.substr(7);
+          if (model.empty()) {
+            cout << Term::DIM << "  Current model: " << assistant.config().model
+                 << Term::RESET << "\n";
+          } else {
+            try {
+              assistant.changeModel(model);
+              cout << Term::SUCCESS << "  Model set to " << model << ".\n"
+                   << Term::RESET;
+            } catch (const exception &error) {
+              cout << Term::ALERT << "  " << error.what() << Term::RESET << "\n";
+            }
+          }
+          continue;
+        }
+        if (message.empty())
+          continue;
+
+        cout << Term::DIM << "  Aegis is thinking..." << Term::RESET << flush;
+        try {
+          const string response = assistant.sendMessage(
+              message, [](const string &toolName) {
+                cout << "\r" << string(32, ' ') << "\r" << Term::PURPLE
+                     << "  ↳ Aegis tool: " << toolName << Term::RESET << "\n"
+                     << Term::DIM << "  Aegis is thinking..." << Term::RESET
+                     << flush;
+              });
+          cout << "\r" << string(32, ' ') << "\r" << Term::PURPLE << Term::BOLD
+               << "  Aegis:" << Term::RESET << "\n";
+          istringstream lines(response);
+          string line;
+          while (getline(lines, line))
+            cout << Term::TEXT << "  │ " << line << Term::RESET << "\n";
+        } catch (const exception &error) {
+          cout << "\r" << string(32, ' ') << "\r" << Term::ALERT
+               << "  AI error: " << error.what() << Term::RESET << "\n";
+        }
+      }
+      cout << Term::DIM << "  Returning to Aegis.\n" << Term::RESET;
+      lastLog = "AI conversation closed.";
+    } catch (const exception &error) {
+      cout << Term::ALERT << "  AI initialization failed: " << error.what()
+           << Term::RESET << "\n";
+      lastLog = "AI initialization failed.";
+    }
+  }
+
+  aegis::json addTask(const string &description) override {
+    const size_t first = description.find_first_not_of(" \t\r\n");
+    const size_t last = description.find_last_not_of(" \t\r\n");
+    if (first == string::npos)
+      return {{"success", false}, {"error", "Task description cannot be empty."}};
+    const string cleaned = description.substr(first, last - first + 1);
+    if (cleaned.size() > 500)
+      return {{"success", false},
+              {"error", "Task description cannot exceed 500 characters."}};
+    return createTaskRecord(cleaned);
+  }
+
+  aegis::json listTasks() const override {
+    aegis::json pending = aegis::json::array();
+    for (const auto &task : tasks) {
+      if (!task.completed)
+        pending.push_back({{"id", task.id}, {"description", task.description}});
+    }
+    return {{"success", true}, {"pending_tasks", pending}};
+  }
+
+  aegis::json completeTask(int id) override {
+    if (id < 1)
+      return {{"success", false}, {"error", "Task ID must be positive."}};
+    const auto task = find_if(tasks.begin(), tasks.end(),
+                              [id](const Task &candidate) {
+                                return candidate.id == id;
+                              });
+    if (task == tasks.end())
+      return {{"success", false}, {"error", "Task ID not found."}};
+    if (task->completed)
+      return {{"success", false}, {"error", "Task is already complete."}};
+    cout << "\n" << Term::WARN << "  Confirm completing task [" << task->id << "] "
+         << task->description << "? [y/N] " << Term::RESET << flush;
+    string confirmation;
+    if (!getline(cin, confirmation) ||
+        (confirmation != "y" && confirmation != "Y" &&
+         confirmation != "yes" && confirmation != "YES"))
+      return {{"success", false},
+              {"cancelled", true},
+              {"error", "Task completion was not confirmed."}};
+    return markTaskComplete(id, true);
+  }
+
+  aegis::json getStudyMinutes() const override {
+    const double progress = min(1.0, static_cast<double>(studyMinutes) / GOAL);
+    return {{"success", true},
+            {"study_minutes", studyMinutes},
+            {"daily_goal_minutes", GOAL},
+            {"goal_percent", static_cast<int>(progress * 100)}};
+  }
+
+  aegis::json addStudyMinutes(int minutes) override {
+    if (minutes < 1 || minutes > 10080)
+      return {{"success", false},
+              {"error", "Study minutes must be between 1 and 10080."}};
+    return adjustStudyMinutes(minutes);
+  }
+
+  aegis::json startTimer(int durationSeconds) override {
+    if (durationSeconds < 1 || durationSeconds > 86400)
+      return {{"success", false},
+              {"error", "Timer duration must be between 1 second and 24 hours."}};
+    runCountdown(durationSeconds, "AI STUDY TIMER");
+    const bool completed = lastLog.find("completed successfully") != string::npos;
+    return {{"success", completed},
+            {"duration_seconds", durationSeconds},
+            {"message", completed ? "Timer completed." : "Timer was cancelled."}};
+  }
+
+  aegis::json productivityStatus() const override {
+    int pending = 0;
+    int completed = 0;
+    for (const auto &task : tasks)
+      task.completed ? ++completed : ++pending;
+    const double progress = min(1.0, static_cast<double>(studyMinutes) / GOAL);
+    return {{"success", true},
+            {"study_minutes", studyMinutes},
+            {"daily_goal_minutes", GOAL},
+            {"goal_percent", static_cast<int>(progress * 100)},
+            {"pending_tasks", pending},
+            {"completed_tasks", completed}};
+  }
+
   void setupCommands() {
     dispatcher["exit"] = [this](const vector<string> &) { running = false; };
     dispatcher["save"] = [this](const vector<string> &) {
-      save();
-      lastLog = "Data state compiled and saved.";
+      lastLog = save() ? "Data state compiled and saved."
+                       : Term::ALERT + "Error: Data could not be saved." + Term::RESET;
     };
 
     dispatcher["study"] = [this](const vector<string> &args) {
       if (args.size() > 1) {
         try {
           int added = stoi(args[1]);
-          studyMinutes += added;
-          lastLog = "Logged " + to_string(added) + " minutes.";
-        } catch (...) {
+          const aegis::json result = adjustStudyMinutes(added);
+          lastLog = result.value("success", false)
+                        ? "Logged " + to_string(added) + " minutes."
+                        : Term::ALERT + result.value("error", string("Invalid study time.")) +
+                              Term::RESET;
+        } catch (const exception &) {
           lastLog = Term::ALERT + "Error: Requires integer." + Term::RESET;
         }
       }
@@ -234,8 +555,12 @@ public:
         string desc;
         for (size_t i = 1; i < args.size(); i++)
           desc += args[i] + (i == args.size() - 1 ? "" : " ");
-        tasks.push_back({nextTaskId++, desc, false});
-        lastLog = "Task added safely.";
+        const aegis::json result = createTaskRecord(desc);
+        lastLog = result.value("success", false)
+                      ? "Task added safely."
+                      : Term::ALERT +
+                            result.value("error", string("Task could not be added.")) +
+                            Term::RESET;
       }
     };
 
@@ -243,14 +568,13 @@ public:
       if (args.size() > 1) {
         try {
           int id = stoi(args[1]);
-          auto it = find_if(tasks.begin(), tasks.end(),
-                            [id](const Task &t) { return t.id == id; });
-          if (it != tasks.end()) {
-            it->completed = true;
-            lastLog = Term::SUCCESS + "Task resolved." + Term::RESET;
-          } else
-            lastLog = Term::DIM + "Target task ID not found." + Term::RESET;
-        } catch (...) {
+          const aegis::json result = markTaskComplete(id, false);
+          lastLog = result.value("success", false)
+                        ? Term::SUCCESS + "Task resolved." + Term::RESET
+                        : Term::DIM +
+                              result.value("error", string("Task could not be completed.")) +
+                              Term::RESET;
+        } catch (const exception &) {
           lastLog = Term::ALERT + "Error: Invalid index." + Term::RESET;
         }
       }
@@ -268,14 +592,8 @@ public:
       }
     };
 
-    // Restored AI Stub Command
     dispatcher["ask"] = [this](const vector<string> &args) {
-      if (args.size() > 1) {
-        aiResponse = "API Offline.";
-        lastLog = Term::PURPLE + "AI routing bypassed." + Term::RESET;
-      } else {
-        lastLog = Term::ALERT + "Usage: ask <query>" + Term::RESET;
-      }
+      runAssistant(args);
     };
   }
 
@@ -284,34 +602,79 @@ public:
     if (!f)
       return;
     string line;
-    getline(f, line);
-    if (!line.empty()) {
+    if (!getline(f, line)) {
+      persistenceLoadFailed = true;
+      cerr << Term::WARN
+           << "Aegis data header is missing; the original file will not be overwritten."
+           << Term::RESET << "\n";
+      return;
+    }
+    {
       stringstream ss(line);
-      ss >> studyMinutes >> nextTaskId;
+      int storedStudyMinutes = 0;
+      int storedNextTaskId = 0;
+      string extra;
+      if (!(ss >> storedStudyMinutes >> storedNextTaskId) ||
+          storedNextTaskId < 1 || (ss >> extra)) {
+        persistenceLoadFailed = true;
+        cerr << Term::WARN
+             << "Aegis data header is invalid; the original file will not be overwritten."
+             << Term::RESET << "\n";
+      } else {
+        studyMinutes = storedStudyMinutes;
+        nextTaskId = storedNextTaskId;
+      }
     }
     while (getline(f, line)) {
-      if (!line.empty())
+      if (line.empty())
+        continue;
+      try {
         tasks.push_back(Task::deserialize(line));
+      } catch (const exception &error) {
+        preservedTaskRecords.push_back(line);
+        cerr << Term::WARN << "Skipping invalid task record while loading "
+             << "(original record will be preserved): " << error.what()
+             << Term::RESET << "\n";
+      }
+    }
+    int maximumTaskId = 0;
+    for (const auto &task : tasks)
+      maximumTaskId = max(maximumTaskId, task.id);
+    if (!persistenceLoadFailed && nextTaskId <= maximumTaskId) {
+      nextTaskId = maximumTaskId == numeric_limits<int>::max()
+                       ? maximumTaskId
+                       : maximumTaskId + 1;
+      cerr << Term::WARN
+           << "Adjusted the next task ID to avoid reusing an existing ID."
+           << Term::RESET << "\n";
     }
   }
 
-  void save() {
-    ofstream f("aegis_v9.dat");
-    f << studyMinutes << " " << nextTaskId << "\n";
+  bool save() {
+    if (persistenceLoadFailed) {
+      cerr << Term::ALERT
+           << "Aegis data was not saved because its header could not be read."
+           << Term::RESET << "\n";
+      return false;
+    }
+    ostringstream contents;
+    contents << studyMinutes << " " << nextTaskId << "\n";
     for (const auto &t : tasks)
-      f << t.serialize() << "\n";
+      contents << t.serialize() << "\n";
+    for (const auto &record : preservedTaskRecords)
+      contents << record << "\n";
+    try {
+      aegis::writeFileAtomically("aegis_v9.dat", contents.str());
+    } catch (const exception &error) {
+      cerr << Term::ALERT << "Unable to save Aegis data: " << error.what()
+           << Term::RESET << "\n";
+      return false;
+    }
+    return true;
   }
 
   void runCountdown(int totalSeconds, const string &title) {
-    Term::hideCursor();
-
-    struct termios oldt, newt;
-    tcgetattr(STDIN_FILENO, &oldt);
-    newt = oldt;
-    newt.c_lflag &= ~(ICANON | ECHO);
-    tcsetattr(STDIN_FILENO, TCSANOW, &newt);
-    int oldf = fcntl(STDIN_FILENO, F_GETFL, 0);
-    fcntl(STDIN_FILENO, F_SETFL, oldf | O_NONBLOCK);
+    TimerTerminalMode terminalMode;
 
     bool aborted = false;
     auto startTime = chrono::steady_clock::now();
@@ -319,9 +682,9 @@ public:
 
     drawTimerFrame(lastRemaining, totalSeconds, title);
 
-    while (lastRemaining > 0) {
+    while (lastRemaining > 0 && !aegis::interruptRequested) {
       char c;
-      if (read(STDIN_FILENO, &c, 1) > 0) {
+      if (terminalMode.readKey(c)) {
         if (c == 'q' || c == 'Q') {
           aborted = true;
           break;
@@ -341,10 +704,8 @@ public:
       }
     }
 
-    tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
-    fcntl(STDIN_FILENO, F_SETFL, oldf);
-    Term::showCursor();
-
+    if (aegis::interruptRequested)
+      aborted = true;
     if (aborted)
       lastLog = Term::WARN + "Timer aborted instantly." + Term::RESET;
     else
@@ -388,16 +749,6 @@ public:
       cout << "  │ " << Term::DIM << pad("  Queue clear. Rest.", 58)
            << Term::DIM << " │\n";
 
-    // Render ai UI block if active(Not anytime soon lol :C)
-    if (!aiResponse.empty()) {
-      cout
-          << "  "
-             "├────────────────────────────────────────────────────────────┤\n";
-      cout << "  │ " << Term::PURPLE << Term::BOLD << pad("AI LINK", 58)
-           << Term::DIM << " │\n";
-      cout << "  │ " << Term::DIM << pad(aiResponse, 58) << Term::DIM << " │\n";
-    }
-
     cout
         << "  ├────────────────────────────────────────────────────────────┤\n";
     cout << "  │ " << Term::DIM << "LOG: " << Term::TEXT << pad(lastLog, 53)
@@ -408,7 +759,7 @@ public:
 
     cout << "  " << Term::DIM
          << "Commands: study <min> | edit time <min> | add <task> \n"
-         << "            done <id> | timer <val>[s/m/h] | ask <q> | exit\n\n"
+         << "            done <id> | timer <val>[s/m/h] | ask | exit\n\n"
          << Term::RESET;
     cout << "  " << Term::ACCENT << "╰─❯ " << Term::TEXT;
   }
@@ -417,7 +768,7 @@ public:
     Term::altScreen();
     load();
     string input;
-    while (running) {
+    while (running && !aegis::interruptRequested) {
       render();
       if (!getline(cin, input))
         break;
@@ -436,23 +787,26 @@ public:
       else
         lastLog = Term::ALERT + "Unknown syntax: " + args[0] + Term::RESET;
     }
-    save();
+    if (!save())
+      cerr << Term::ALERT << "Unable to save Aegis data to aegis_v9.dat."
+           << Term::RESET << "\n";
   }
 };
 
-AegisEngine *globalEnginePtr = nullptr;
-void handleSignal(int signum) {
-  if (globalEnginePtr)
-    globalEnginePtr->save();
-  Term::showCursor();
-  Term::mainScreen();
-  exit(signum);
+void handleSignal(int) {
+  aegis::interruptRequested = 1;
 }
 
 int main() {
-  signal(SIGINT, handleSignal);
+  struct sigaction action {};
+  action.sa_handler = handleSignal;
+  sigemptyset(&action.sa_mask);
+  action.sa_flags = 0;
+  if (sigaction(SIGINT, &action, nullptr) < 0) {
+    cerr << "Unable to configure interrupt handling: " << strerror(errno) << "\n";
+    return 1;
+  }
   AegisEngine engine;
-  globalEnginePtr = &engine;
   engine.run();
   return 0;
 }

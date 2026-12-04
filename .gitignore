@@ -1,0 +1,15 @@
+/build/
+/cmake-build-*/
+/aegis
+/main
+/aegis_v9.dat
+/aegis_ai_config.json
+/aegis_ai_history.json
+.DS_Store
+*.tmp.*
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+*.dSYM/

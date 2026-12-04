@@ -1,0 +1,249 @@
+#include "ollama_client.h"
+#include "interrupt_state.h"
+
+#include <curl/curl.h>
+
+#include <cmath>
+#include <cstdint>
+#include <memory>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace aegis {
+namespace {
+
+class CurlGlobal {
+public:
+  CurlGlobal() {
+    const CURLcode result = curl_global_init(CURL_GLOBAL_DEFAULT);
+    if (result != CURLE_OK)
+      throw std::runtime_error(std::string("libcurl initialization failed: ") +
+                               curl_easy_strerror(result));
+  }
+
+  ~CurlGlobal() { curl_global_cleanup(); }
+};
+
+CurlGlobal &curlGlobal() {
+  static CurlGlobal instance;
+  return instance;
+}
+
+struct HttpResponse {
+  std::string body;
+  bool exceededLimit = false;
+  bool allocationFailed = false;
+};
+
+constexpr size_t MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+size_t receiveResponse(char *data, size_t size, size_t count, void *target) {
+  auto &response = *static_cast<HttpResponse *>(target);
+  if (size != 0 && count > static_cast<size_t>(-1) / size) {
+    response.exceededLimit = true;
+    return 0;
+  }
+  const size_t bytes = size * count;
+  if (bytes > MAX_RESPONSE_BYTES - response.body.size()) {
+    response.exceededLimit = true;
+    return 0;
+  }
+  try {
+    response.body.append(data, bytes);
+  } catch (const std::bad_alloc &) {
+    response.allocationFailed = true;
+    return 0;
+  }
+  return bytes;
+}
+
+int reportTransferProgress(void *, curl_off_t, curl_off_t, curl_off_t,
+                           curl_off_t) {
+  return aegis::interruptRequested ? 1 : 0;
+}
+
+template <typename Value>
+void setOption(CURL *handle, CURLoption option, Value value) {
+  const CURLcode result = curl_easy_setopt(handle, option, value);
+  if (result != CURLE_OK)
+    throw std::runtime_error(std::string("Unable to configure Ollama HTTP request: ") +
+                             curl_easy_strerror(result));
+}
+
+std::string trimTrailingSlash(std::string value) {
+  while (!value.empty() && value.back() == '/')
+    value.pop_back();
+  return value;
+}
+
+bool isLoopbackEndpoint(const std::string &endpoint) {
+  const std::string prefix = "http://";
+  if (endpoint.compare(0, prefix.size(), prefix) != 0)
+    return false;
+
+  const std::string authority = endpoint.substr(prefix.size());
+  const size_t slash = authority.find('/');
+  const std::string hostAndPort = authority.substr(0, slash);
+  const size_t colon = hostAndPort.rfind(':');
+  const std::string host = colon == std::string::npos
+                               ? hostAndPort
+                               : hostAndPort.substr(0, colon);
+  const std::string port = colon == std::string::npos
+                               ? "11434"
+                               : hostAndPort.substr(colon + 1);
+  if (host != "127.0.0.1" && host != "[::1]")
+    return false;
+  if (port.empty())
+    return false;
+  try {
+    size_t parsed = 0;
+    const unsigned long value = std::stoul(port, &parsed);
+    return parsed == port.size() && value >= 1 && value <= 65535;
+  } catch (const std::exception &) {
+    return false;
+  }
+}
+
+void validateConfig(const OllamaConfig &config) {
+  if (!isLoopbackEndpoint(trimTrailingSlash(config.endpoint)))
+    throw std::invalid_argument(
+        "Ollama endpoint must use local loopback HTTP.");
+  if (config.model.empty())
+    throw std::invalid_argument("Ollama model name cannot be empty.");
+  if (config.temperature < 0.0 || config.temperature > 2.0)
+    throw std::invalid_argument("Temperature must be between 0 and 2.");
+  if (!std::isfinite(config.temperature))
+    throw std::invalid_argument("Temperature must be a finite number.");
+  if (config.maxTokens < 1 || config.maxTokens > 32768)
+    throw std::invalid_argument("Maximum tokens must be between 1 and 32768.");
+  if (config.timeoutSeconds < 1 || config.timeoutSeconds > 3600)
+    throw std::invalid_argument("Request timeout must be between 1 and 3600 seconds.");
+}
+
+} // namespace
+
+OllamaClient::OllamaClient(OllamaConfig config) : config_(std::move(config)) {
+  validateConfig(config_);
+  (void)curlGlobal();
+}
+
+const OllamaConfig &OllamaClient::config() const { return config_; }
+
+void OllamaClient::setConfig(OllamaConfig config) {
+  validateConfig(config);
+  config_ = std::move(config);
+}
+
+nlohmann::json OllamaClient::chat(const nlohmann::json &messages,
+                                  const nlohmann::json &tools) const {
+  (void)curlGlobal();
+  CURL *rawHandle = curl_easy_init();
+  if (!rawHandle)
+    throw std::runtime_error("Unable to create an Ollama HTTP request.");
+  const auto cleanup = [](CURL *handle) { curl_easy_cleanup(handle); };
+  const std::unique_ptr<CURL, decltype(cleanup)> handle(rawHandle, cleanup);
+
+  const std::string requestUrl =
+      trimTrailingSlash(config_.endpoint) + "/api/chat";
+  const nlohmann::json request = {
+      {"model", config_.model},
+      {"messages", messages},
+      {"tools", tools},
+      {"stream", false},
+      {"options",
+       {{"temperature", config_.temperature},
+        {"num_predict", config_.maxTokens}}}};
+  const std::string requestBody = request.dump();
+  HttpResponse httpResponse;
+  char errorBuffer[CURL_ERROR_SIZE] = {};
+  curl_slist *rawHeaders = curl_slist_append(nullptr, "Content-Type: application/json");
+  if (!rawHeaders)
+    throw std::runtime_error("Unable to allocate HTTP request headers.");
+  const auto freeHeaders = [](curl_slist *headers) { curl_slist_free_all(headers); };
+  const std::unique_ptr<curl_slist, decltype(freeHeaders)> headers(rawHeaders,
+                                                                  freeHeaders);
+
+  setOption(handle.get(), CURLOPT_URL, requestUrl.c_str());
+  setOption(handle.get(), CURLOPT_HTTPHEADER, headers.get());
+  setOption(handle.get(), CURLOPT_PROXY, "");
+  setOption(handle.get(), CURLOPT_POST, 1L);
+  setOption(handle.get(), CURLOPT_POSTFIELDS, requestBody.c_str());
+  setOption(handle.get(), CURLOPT_POSTFIELDSIZE,
+            static_cast<long>(requestBody.size()));
+  setOption(handle.get(), CURLOPT_WRITEFUNCTION, receiveResponse);
+  setOption(handle.get(), CURLOPT_WRITEDATA, &httpResponse);
+  setOption(handle.get(), CURLOPT_ERRORBUFFER, errorBuffer);
+  setOption(handle.get(), CURLOPT_CONNECTTIMEOUT, 5L);
+  setOption(handle.get(), CURLOPT_TIMEOUT, config_.timeoutSeconds);
+  setOption(handle.get(), CURLOPT_NOSIGNAL, 1L);
+  setOption(handle.get(), CURLOPT_NOPROGRESS, 0L);
+  setOption(handle.get(), CURLOPT_XFERINFOFUNCTION, reportTransferProgress);
+
+  const CURLcode result = curl_easy_perform(handle.get());
+  if (result != CURLE_OK) {
+    if (aegis::interruptRequested)
+      throw std::runtime_error("Ollama request interrupted.");
+    if (httpResponse.allocationFailed)
+      throw std::runtime_error("Unable to allocate memory for the Ollama response.");
+    if (httpResponse.exceededLimit)
+      throw std::runtime_error("Ollama response exceeded the 16 MiB safety limit.");
+    const std::string detail =
+        errorBuffer[0] == '\0' ? curl_easy_strerror(result) : errorBuffer;
+    if (result == CURLE_OPERATION_TIMEDOUT)
+      throw std::runtime_error("Ollama request timed out: " + detail);
+    throw std::runtime_error(
+        "Cannot reach local Ollama at " + config_.endpoint + ": " + detail +
+        ". Start Ollama and try again.");
+  }
+
+  long statusCode = 0;
+  const CURLcode infoResult =
+      curl_easy_getinfo(handle.get(), CURLINFO_RESPONSE_CODE, &statusCode);
+  if (infoResult != CURLE_OK)
+    throw std::runtime_error(std::string("Unable to read Ollama HTTP status: ") +
+                             curl_easy_strerror(infoResult));
+
+  if (statusCode < 200 || statusCode >= 300) {
+    std::string detail = httpResponse.body.substr(0, 512);
+    if (nlohmann::json::accept(httpResponse.body)) {
+      const nlohmann::json errorResponse =
+          nlohmann::json::parse(httpResponse.body);
+      if (errorResponse.is_object() && errorResponse.contains("error") &&
+          errorResponse.at("error").is_string())
+        detail = errorResponse.at("error").get<std::string>();
+    }
+    if (detail.empty())
+      detail = "HTTP " + std::to_string(statusCode);
+    if (detail.find("model") != std::string::npos &&
+        (detail.find("not found") != std::string::npos ||
+         detail.find("pull") != std::string::npos))
+      throw std::runtime_error("Ollama model '" + config_.model +
+                               "' is unavailable. Pull the model locally and retry. (" +
+                               detail + ")");
+    throw std::runtime_error("Ollama request failed (HTTP " +
+                             std::to_string(statusCode) + "): " + detail);
+  }
+
+  nlohmann::json parsedResponse;
+  try {
+    parsedResponse = nlohmann::json::parse(httpResponse.body);
+  } catch (const nlohmann::json::exception &error) {
+    throw std::runtime_error(std::string("Ollama returned malformed JSON: ") +
+                             error.what());
+  }
+
+  if (parsedResponse.contains("error")) {
+    if (!parsedResponse.at("error").is_string())
+      throw std::runtime_error("Ollama returned an error with an invalid format.");
+    throw std::runtime_error("Ollama error: " +
+                             parsedResponse.at("error").get<std::string>());
+  }
+  if (!parsedResponse.contains("message") ||
+      !parsedResponse.at("message").is_object())
+    throw std::runtime_error("Ollama response did not contain a chat message.");
+  return parsedResponse;
+}
+
+} // namespace aegis
